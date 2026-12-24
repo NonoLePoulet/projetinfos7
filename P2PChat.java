@@ -1,0 +1,274 @@
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+/**
+ * Chat P2P simple, avec une zone de saisie fixe en bas du terminal.
+ * Chaque pair est à la fois serveur (il écoute sur un port)
+ * et client (il peut se connecter à d'autres pairs).
+ *
+ * Utilisation :
+ *   java P2PChat <pseudo> <port> [hote:port ...]
+ *
+ * Commandes dans le chat :
+ *   /connect <hote> <port>   se connecter à un autre pair
+ *   /peers                   lister les pairs connectés
+ *   /quit                    quitter
+ */
+public class P2PChat {
+
+    // ------------------------------------------------------------------
+    // Gestion de l'écran avec les séquences ANSI :
+    // les lignes 1 à (hauteur-3) forment une zone qui défile (les messages),
+    // la ligne (hauteur-2) est un séparateur, la ligne (hauteur-1) sert à écrire.
+    // La toute dernière ligne reste vide : quand on appuie sur Entrée, la console
+    // y descend le curseur. Si la saisie était sur la dernière ligne, ce retour
+    // à la ligne ferait défiler tout l'écran (et dupliquerait la ligne "> ").
+    // ------------------------------------------------------------------
+    static class Ecran {
+        private static final String CSI = "\u001b[";
+        private static final String SAUVER_CURSEUR = "\u001b7";
+        private static final String RESTAURER_CURSEUR = "\u001b8";
+        private static final String INVITE = "> ";
+
+        private final PrintStream out = System.out;
+        private int lignes = 24, colonnes = 80;
+
+        private int finZone()      { return lignes - 3; }
+        private int ligneSep()     { return lignes - 2; }
+        private int ligneSaisie()  { return lignes - 1; }
+
+        void ouvrir() {
+            detecterTaille();
+            synchronized (this) {
+                out.print(CSI + "2J");                          // efface l'écran
+                out.print(CSI + "1;" + finZone() + "r");        // zone de défilement
+                out.print(CSI + ligneSep() + ";1H" + CSI + "2K" + "─".repeat(colonnes));
+                viderSaisie();
+            }
+        }
+
+        /** Affiche un message dans la zone du haut sans toucher à ce que l'utilisateur tape. */
+        synchronized void afficher(String msg) {
+            out.print(SAUVER_CURSEUR);
+            out.print(CSI + finZone() + ";1H");      // dernière ligne de la zone de messages
+            out.print("\n" + msg);                    // fait défiler la zone d'une ligne
+            out.print(RESTAURER_CURSEUR);
+            out.flush();
+        }
+
+        /** Efface la ligne de saisie (et la ligne vide dessous) puis replace le curseur. */
+        synchronized void viderSaisie() {
+            out.print(CSI + lignes + ";1H" + CSI + "2K");
+            out.print(CSI + ligneSaisie() + ";1H" + CSI + "2K" + INVITE);
+            out.flush();
+        }
+
+        void fermer() {
+            synchronized (this) {
+                out.print(CSI + "r");      // annule la zone de défilement
+                out.print(CSI + "2J" + CSI + "H");
+                out.flush();
+            }
+        }
+
+        /** Récupère la taille du terminal (variables LINES/COLUMNS, sinon via le système). */
+        private void detecterTaille() {
+            try {
+                String l = System.getenv("LINES"), c = System.getenv("COLUMNS");
+                if (l != null && c != null) {
+                    lignes = Integer.parseInt(l.trim());
+                    colonnes = Integer.parseInt(c.trim());
+                    return;
+                }
+                // On écrit le résultat dans un fichier temporaire pour que la commande
+                // garde le vrai terminal comme sortie (sinon elle ne peut pas le mesurer).
+                Path tmp = Files.createTempFile("taille", ".txt");
+                ProcessBuilder pb;
+                if (System.getProperty("os.name").toLowerCase().contains("win")) {
+                    pb = new ProcessBuilder("powershell", "-NoProfile", "-Command",
+                            "([Console]::WindowHeight.ToString() + ' ' + [Console]::WindowWidth)"
+                            + " | Out-File -Encoding ascii -FilePath '" + tmp + "'");
+                } else {
+                    pb = new ProcessBuilder("sh", "-c", "stty size < /dev/tty > '" + tmp + "'");
+                }
+                pb.inheritIO().start().waitFor();
+                String[] t = Files.readString(tmp).trim().split("\\s+");
+                Files.deleteIfExists(tmp);
+                lignes = Integer.parseInt(t[0]);
+                colonnes = Integer.parseInt(t[1]);
+            } catch (Exception e) {
+                // on garde 24 x 80 par défaut
+            }
+            if (lignes < 5) lignes = 24;
+            if (colonnes < 10) colonnes = 80;
+        }
+    }
+
+    // ------------------------------------------------------------------
+
+    private final String pseudo;
+    private final int port;
+    private final CopyOnWriteArrayList<Peer> peers = new CopyOnWriteArrayList<>();
+    private final Ecran ecran = new Ecran();
+
+    public P2PChat(String pseudo, int port) {
+        this.pseudo = pseudo;
+        this.port = port;
+    }
+
+    /** Représente une connexion vers un autre pair. */
+    private class Peer implements Runnable {
+        private final Socket socket;
+        private final PrintWriter out;
+        private final BufferedReader in;
+
+        Peer(Socket socket) throws IOException {
+            this.socket = socket;
+            this.out = new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
+            this.in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+        }
+
+        void send(String msg) {
+            out.println(msg);
+        }
+
+        String address() {
+            return socket.getInetAddress().getHostAddress() + ":" + socket.getPort();
+        }
+
+        @Override
+        public void run() {
+            try {
+                String line;
+                while ((line = in.readLine()) != null) {
+                    ecran.afficher(line);
+                }
+            } catch (IOException ignored) {
+                // connexion coupée
+            } finally {
+                if (peers.contains(this)) {
+                    close();
+                    ecran.afficher("[info] Pair déconnecté : " + address());
+                }
+            }
+        }
+
+        void close() {
+            peers.remove(this);
+            try { socket.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    /** Ajoute une connexion et démarre un thread pour lire ses messages. */
+    private void addPeer(Socket socket) throws IOException {
+        Peer p = new Peer(socket);
+        peers.add(p);
+        Thread t = new Thread(p);
+        t.setDaemon(true);
+        t.start();
+        ecran.afficher("[info] Connecté à " + p.address());
+    }
+
+    /** Thread serveur : accepte les connexions entrantes. */
+    private void startServer() {
+        Thread t = new Thread(() -> {
+            try (ServerSocket server = new ServerSocket(port)) {
+                ecran.afficher("[info] En écoute sur le port " + port);
+                while (true) {
+                    addPeer(server.accept());
+                }
+            } catch (IOException e) {
+                ecran.fermer();
+                System.err.println("[erreur] Serveur : " + e.getMessage());
+                System.exit(1);
+            }
+        });
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** Se connecte à un autre pair. */
+    private void connect(String host, int peerPort) {
+        try {
+            addPeer(new Socket(host, peerPort));
+        } catch (IOException e) {
+            ecran.afficher("[erreur] Impossible de se connecter à " + host + ":" + peerPort
+                    + " (" + e.getMessage() + ")");
+        }
+    }
+
+    /** Envoie un message à tous les pairs connectés. */
+    private void broadcast(String msg) {
+        for (Peer p : peers) {
+            p.send(msg);
+        }
+    }
+
+    /** Boucle principale : lit le clavier et envoie les messages. */
+    private void run(String[] initialPeers) throws IOException {
+        ecran.ouvrir();
+        startServer();
+
+        for (String hp : initialPeers) {
+            String[] parts = hp.split(":");
+            if (parts.length == 2) {
+                connect(parts[0], Integer.parseInt(parts[1]));
+            } else {
+                ecran.afficher("[erreur] Format attendu hote:port -> " + hp);
+            }
+        }
+
+        ecran.afficher("Bienvenue " + pseudo + " ! Commandes : /connect hote port, /peers, /quit");
+
+        // Console.reader() utilise l'encodage du terminal (accents corrects)
+        Reader source = System.console() != null
+                ? System.console().reader()
+                : new InputStreamReader(System.in);
+        BufferedReader clavier = new BufferedReader(source);
+
+        String line;
+        while ((line = clavier.readLine()) != null) {
+            ecran.viderSaisie();
+            line = line.trim();
+            if (line.isEmpty()) continue;
+
+            if (line.equals("/quit")) {
+                break;
+            } else if (line.startsWith("/connect")) {
+                String[] parts = line.split("\\s+");
+                if (parts.length == 3) {
+                    connect(parts[1], Integer.parseInt(parts[2]));
+                } else {
+                    ecran.afficher("Usage : /connect <hote> <port>");
+                }
+            } else if (line.equals("/peers")) {
+                if (peers.isEmpty()) ecran.afficher("[info] Aucun pair connecté");
+                for (Peer p : peers) ecran.afficher(" - " + p.address());
+            } else {
+                String msg = "[" + pseudo + "] " + line;
+                broadcast(msg);
+                ecran.afficher(msg);   // on affiche aussi son propre message
+            }
+        }
+
+        for (Peer p : peers) p.close();
+        ecran.fermer();
+        System.out.println("Au revoir !");
+    }
+
+    public static void main(String[] args) throws IOException {
+        if (args.length < 2) {
+            System.out.println("Usage : java P2PChat <pseudo> <port> [hote:port ...]");
+            return;
+        }
+        String pseudo = args[0];
+        int port = Integer.parseInt(args[1]);
+        String[] initialPeers = new String[args.length - 2];
+        System.arraycopy(args, 2, initialPeers, 0, initialPeers.length);
+
+        new P2PChat(pseudo, port).run(initialPeers);
+    }
+}
