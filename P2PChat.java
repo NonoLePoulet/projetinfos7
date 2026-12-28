@@ -2,12 +2,14 @@ import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.GeneralSecurityException;   // [AJOUT]
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Chat P2P simple, avec une zone de saisie fixe en bas du terminal.
  * Chaque pair est à la fois serveur (il écoute sur un port)
  * et client (il peut se connecter à d'autres pairs).
+ * [AJOUT] Les messages sont chiffrés avec le Double Ratchet.
  *
  * Utilisation :
  *   java P2PChat <pseudo> <port> [hote:port ...]
@@ -16,6 +18,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *   /connect <hote> <port>   se connecter à un autre pair
  *   /peers                   lister les pairs connectés
  *   /quit                    quitter
+ *
+ * [AJOUT] = ajouté pour le Double Ratchet
+ * [MODIF] = modifié pour le Double Ratchet
+ * [BUG]   = correction du port invalide
  */
 public class P2PChat {
 
@@ -124,15 +130,64 @@ public class P2PChat {
         private final Socket socket;
         private final PrintWriter out;
         private final BufferedReader in;
+        private final boolean jeSuisAlice;      // [AJOUT] vrai si c'est moi qui me connecte
+        private DoubleRatchet ratchet;          // [AJOUT]
+        private volatile boolean pret = false;  // [AJOUT] vrai quand on peut écrire
 
-        Peer(Socket socket) throws IOException {
+        Peer(Socket socket, boolean jeSuisAlice) throws IOException {   // [MODIF]
             this.socket = socket;
+            this.jeSuisAlice = jeSuisAlice;   // [AJOUT]
             this.out = new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
             this.in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
         }
 
+        /** [MODIF] Chiffre le message puis l'envoie. */
         void send(String msg) {
-            out.println(msg);
+            if (!pret) {
+                ecran.afficher("[info] Connexion pas encore prête, message non envoyé à " + address());
+                return;
+            }
+            try {
+                out.println(ratchet.chiffrer(msg));
+            } catch (GeneralSecurityException e) {
+                ecran.afficher("[erreur] Chiffrement impossible : " + e.getMessage());
+            }
+        }
+
+        /** [AJOUT] Échange les clés publiques et démarre le Double Ratchet. */
+        private void echangerCles() throws IOException, GeneralSecurityException {
+            DiffieHellmanJCA maPaire = new DiffieHellmanJCA();
+            out.println(maPaire.getClePubliqueBase64());
+            String cleAutre = in.readLine();
+            if (cleAutre == null) throw new IOException("connexion coupée");
+
+            byte[] secret = maPaire.deriverCleAES(
+                    DiffieHellmanJCA.clePubliqueDepuisBase64(cleAutre)).getEncoded();
+
+            if (jeSuisAlice) {
+                ratchet = DoubleRatchet.initAlice(secret, cleAutre);
+                out.println(ratchet.chiffrer(""));  // message vide pour que Bob puisse écrire
+                devenirPret();
+            } else {
+                ratchet = DoubleRatchet.initBob(secret, maPaire);
+            }
+        }
+
+        /** [AJOUT] Indique qu'on peut écrire. */
+        private void devenirPret() {
+            pret = true;
+            ecran.afficher("[info] Connexion chiffrée avec " + address());
+        }
+
+        /** [AJOUT] Déchiffre un message reçu et l'affiche. */
+        private void recevoir(String ligne) {
+            try {
+                String texte = ratchet.dechiffrer(ligne);
+                if (!pret) devenirPret();
+                if (!texte.isEmpty()) ecran.afficher(texte);
+            } catch (GeneralSecurityException e) {
+                ecran.afficher("[alerte] " + e.getMessage());
+            }
         }
 
         String address() {
@@ -142,12 +197,15 @@ public class P2PChat {
         @Override
         public void run() {
             try {
+                echangerCles();   // [AJOUT]
                 String line;
                 while ((line = in.readLine()) != null) {
-                    ecran.afficher(line);
+                    recevoir(line);   // [MODIF]
                 }
             } catch (IOException ignored) {
                 // connexion coupée
+            } catch (GeneralSecurityException | IllegalArgumentException e) {   // [AJOUT]
+                ecran.afficher("[erreur] Échange de clés impossible avec " + address());
             } finally {
                 if (peers.contains(this)) {
                     close();
@@ -163,8 +221,8 @@ public class P2PChat {
     }
 
     /** Ajoute une connexion et démarre un thread pour lire ses messages. */
-    private void addPeer(Socket socket) throws IOException {
-        Peer p = new Peer(socket);
+    private void addPeer(Socket socket, boolean jeSuisAlice) throws IOException {   // [MODIF]
+        Peer p = new Peer(socket, jeSuisAlice);   // [MODIF]
         peers.add(p);
         Thread t = new Thread(p);
         t.setDaemon(true);
@@ -178,7 +236,7 @@ public class P2PChat {
             try (ServerSocket server = new ServerSocket(port)) {
                 ecran.afficher("[info] En écoute sur le port " + port);
                 while (true) {
-                    addPeer(server.accept());
+                    addPeer(server.accept(), false);   // [MODIF] je joue Bob
                 }
             } catch (IOException e) {
                 ecran.fermer();
@@ -191,12 +249,14 @@ public class P2PChat {
     }
 
     /** Se connecte à un autre pair. */
-    private void connect(String host, int peerPort) {
+    private void connect(String host, String peerPort) {   // [BUG]
         try {
-            addPeer(new Socket(host, peerPort));
+            addPeer(new Socket(host, Integer.parseInt(peerPort)), true);   // [MODIF] je joue Alice
         } catch (IOException e) {
             ecran.afficher("[erreur] Impossible de se connecter à " + host + ":" + peerPort
                     + " (" + e.getMessage() + ")");
+        } catch (IllegalArgumentException e) {   // [BUG]
+            ecran.afficher("[erreur] Port invalide : " + peerPort);
         }
     }
 
@@ -215,7 +275,7 @@ public class P2PChat {
         for (String hp : initialPeers) {
             String[] parts = hp.split(":");
             if (parts.length == 2) {
-                connect(parts[0], Integer.parseInt(parts[1]));
+                connect(parts[0], parts[1]);   // [BUG]
             } else {
                 ecran.afficher("[erreur] Format attendu hote:port -> " + hp);
             }
@@ -240,7 +300,7 @@ public class P2PChat {
             } else if (line.startsWith("/connect")) {
                 String[] parts = line.split("\\s+");
                 if (parts.length == 3) {
-                    connect(parts[1], Integer.parseInt(parts[2]));
+                    connect(parts[1], parts[2]);   // [BUG]
                 } else {
                     ecran.afficher("Usage : /connect <hote> <port>");
                 }
