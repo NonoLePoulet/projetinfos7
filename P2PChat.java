@@ -134,6 +134,11 @@ public class P2PChat {
         private DoubleRatchet ratchet;          // [AJOUT]
         private volatile boolean pret = false;  // [AJOUT] vrai quand on peut écrire
 
+        private DiffieHellmanJCA maPaire;   // mes clés pour cette connexion
+        private String cleAutre;            // la clé publique de l'autre
+        private SMP smp;                    // la vérification en cours
+        private String smp1EnAttente;       // demande reçue, en attente de mon secret
+
         Peer(Socket socket, boolean jeSuisAlice) throws IOException {   // [MODIF]
             this.socket = socket;
             this.jeSuisAlice = jeSuisAlice;   // [AJOUT]
@@ -153,7 +158,50 @@ public class P2PChat {
                 ecran.afficher("[erreur] Chiffrement impossible : " + e.getMessage());
             }
         }
+        
+        /** Appelée par /auth : je lance la vérification, ou j'accepte celle de l'autre. */
+        synchronized void authentifier(String motSecret) {
+            if (!pret) {
+                ecran.afficher("[auth] Connexion pas encore prête");
+                return;
+            }
+            try {
+                smp = new SMP(motSecret, maPaire, cleAutre); // le secret est lié à cette connexion
+                if (smp1EnAttente == null) {        // personne ne m'a rien demandé : je commence
+                    send(smp.initier());
+                    ecran.afficher("[auth] Demande envoyée à " + address());
+                } else {                            // l'autre a commencé : je lui réponds
+                    send(smp.traiterEtape(smp1EnAttente));
+                    ecran.afficher("[auth] Vérification en cours...");
+                }
+            } catch (GeneralSecurityException e) {
+                ecran.afficher("[auth] Échec : " + e.getMessage());
+            }
+            smp1EnAttente = null;  // la demande est traitée, on l'oublie
+        }
 
+        /** Reçoit une trame SMP de l'autre et répond si nécessaire. */
+        private synchronized void traiterSMP(String trame) {
+            if (trame.startsWith("SMP1:")) {        // l'autre me demande de m'authentifier
+                smp1EnAttente = trame;
+                ecran.afficher("[auth] " + address() + " veut vérifier votre identité : tapez /auth <secret>");
+                return;
+            }
+            if (smp == null) return;                // aucune vérification en cours
+            try {
+                String reponse = smp.traiterEtape(trame);  // vérifie ce qu'il envoie et prépare la suite
+                if (reponse != null) send(reponse);
+                if (smp.estTermine()) {  // dernière étape : on connaît le résultat
+                    ecran.afficher(smp.estAuthentifie() ? "[auth] Identité vérifiée : " + address()
+                                                        : "[auth] ÉCHEC : secrets différents");
+                    smp = null;
+                }
+            } catch (GeneralSecurityException | IllegalStateException e) {  // trame trafiquée ou inattendue
+                ecran.afficher("[auth] Échec : " + e.getMessage());
+                smp = null;
+            }
+        }
+        
         /** [AJOUT] Échange les clés publiques et démarre le Double Ratchet. */
         private void echangerCles() throws IOException, GeneralSecurityException {
             DiffieHellmanJCA maPaire = new DiffieHellmanJCA();
@@ -161,6 +209,9 @@ public class P2PChat {
             String cleAutre = in.readLine();
             if (cleAutre == null) throw new IOException("connexion coupée");
 
+            this.maPaire = maPaire;     // on les garde pour la commande /auth
+            this.cleAutre = cleAutre;
+            
             byte[] secret = maPaire.deriverCleAES(
                     DiffieHellmanJCA.clePubliqueDepuisBase64(cleAutre)).getEncoded();
 
@@ -184,7 +235,9 @@ public class P2PChat {
             try {
                 String texte = ratchet.dechiffrer(ligne);
                 if (!pret) devenirPret();
-                if (!texte.isEmpty()) ecran.afficher(texte);
+                //if (!texte.isEmpty()) ecran.afficher(texte);
+                if (SMP.estTrameSMP(texte)) traiterSMP(texte);             // trame SMP
+                else if (!texte.isEmpty()) ecran.afficher(texte);          // message normal
             } catch (GeneralSecurityException e) {
                 ecran.afficher("[alerte] " + e.getMessage());
             }
@@ -304,6 +357,10 @@ public class P2PChat {
                 } else {
                     ecran.afficher("Usage : /connect <hote> <port>");
                 }
+            } else if (line.startsWith("/auth")) {  // SMP : lance la vérification avec chaque pair connecté
+                String motSecret = line.substring(5).trim();
+                if (motSecret.isEmpty()) ecran.afficher("Usage : /auth <secret>");
+                else for (Peer p : peers) p.authentifier(motSecret);
             } else if (line.equals("/peers")) {
                 if (peers.isEmpty()) ecran.afficher("[info] Aucun pair connecté");
                 for (Peer p : peers) ecran.afficher(" - " + p.address());
