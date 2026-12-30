@@ -18,6 +18,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *   /connect <hote> <port>   se connecter à un autre pair
  *   /peers                   lister les pairs connectés
  *   /quit                    quitter
+ *   /auth <secret>           pour réaliser l'authentification SMP
  *
  * [AJOUT] = ajouté pour le Double Ratchet
  * [MODIF] = modifié pour le Double Ratchet
